@@ -1,0 +1,8 @@
+# TV 1 (brand not recorded), 2.8 h of viewing, 2026-11-29, stream at 3.5 Mbit/s, Galaxy J3 as the stick
+BLOCK_MB=0.63
+REREAD_MB=11.83
+AMPLIFICATION=4.18
+RING_MIN_MB=14.4
+LEAD_MB=2.1
+USB_MIN_KBS=1787
+OPENING_MB=44.9

@@ -1,0 +1,5 @@
+# Copy to /data/local/tmp/stickd.conf, with the values printed by tools/make_image.py.
+# Example: 32 GB image, live.ts 17 GB long (~11 h at 3.5 Mbit/s)
+IMG=/data/local/tmp/stick.img
+LIVE_OFFSET=17247502336
+LIVE_BYTES=17110857600

@@ -1,0 +1,9 @@
+[Unit]
+Description=USBcast web remote (port 8771)
+
+[Service]
+ExecStart=/usr/bin/python3 %h/usbcast/server/remote.py
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

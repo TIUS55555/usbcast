@@ -1,0 +1,144 @@
+#!/bin/bash
+# tv: send a video to the TV through the phone that acts as a USB stick (stickd.sh on the phone,
+# port 9000). The video is converted to MPEG-TS, H.264 + AAC, 720p, constant 3.5 Mbit/s; on the TV,
+# open TVNTFS -> live.ts once.
+#
+#   tv https://www.youtube.com/watch?v=...     any site yt-dlp supports
+#   tv ~/videos/film.mkv                       a file or a direct http(s) link
+#   tv "rai 1"                                 a live channel from the lists of remote.py
+#   tv channels                                list the channels
+#   tv +15 / tv -5 / tv goto 47:40             jump in the film on air (minutes, or a time)
+#   tv stop                                    stop sending
+#
+# A new tv while the TV is watching changes channel without reopening live.ts: ringfs on the phone
+# places the new video just ahead of the point the TV is reading and answers with the stream clock
+# (PCR) there; the new video's timestamps continue from it (with the MPEG-TS discontinuity flag), so
+# the TV sees one continuous video. A jump is a channel change to the same film, from a new position:
+# the state of the current send is kept in ~/.usbcast/state.
+#
+# Sending is faster than real time: ringfs keeps at most 96 MB ahead of the TV and TCP holds the rest.
+#
+# Environment:
+#   TV_PHONE     phone address (default 192.168.1.124)       TV_PORT     ringfs port (9000)
+#   TV_LANG      preferred audio language, e.g. ita, eng     TV_START    start position in seconds
+#   TV_YTDLP     yt-dlp command (yt-dlp)                     TV_REALTIME=1  send at real-time speed
+#   TV_ADB=0     do not check/start stickd through adb (tests in emulation)
+export LC_ALL=C                    # awk and ffmpeg: decimal point, whatever the locale
+DIR=~/.usbcast
+STATE=$DIR/state
+mkdir -p "$DIR"
+hms() { printf '%d:%02d:%02d' $(($1 / 3600)) $(($1 % 3600 / 60)) $(($1 % 60)); }
+
+# jumps: tv +N, tv -N, tv goto H:MM:SS
+JUMP=; GOTO=
+if [[ "$1" =~ ^[+-][0-9]+$ ]]; then JUMP=$1
+elif [ "$1" = goto ] && [[ "$2" =~ ^[0-9]+(:[0-9]{1,2}){0,2}$ ]]; then
+  GOTO=$(awk -F: '{s = 0; for (i = 1; i <= NF; i++) s = s * 60 + $i; print s}' <<<"$2")
+fi
+if [ -n "$JUMP$GOTO" ]; then
+  [ -f "$STATE" ] || { echo "nothing on air to move"; exit 1; }
+  . "$STATE"
+  [ "$KIND" = film ] || { echo "jumps work only in a film or a direct link, not in a live channel or on YouTube"; exit 1; }
+  set -- "$SOURCE"
+fi
+
+PHONE=${TV_PHONE:-192.168.1.124}
+PORT=${TV_PORT:-9000}
+VB=${2:-2800}                      # video kbit/s
+HEIGHT=720; AB=160; MUX=3500       # MUX must match the fake ending of the image (tools/make_ending.sh)
+YT="${TV_YTDLP:-yt-dlp} -q --no-warnings"
+UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36"
+REMOTE="python3 $(dirname "$(readlink -f "$0")")/remote.py"
+RE=; [ -n "$TV_REALTIME" ] && RE=-re
+TMP=/tmp/tv.$USER
+
+# only one tv at a time: an older one still at work (for example probing a channel) is stopped
+if [ -f "$DIR/tv.pid" ]; then
+  OLD=$(cat "$DIR/tv.pid")
+  [ "$OLD" != $$ ] && grep -q tv "/proc/$OLD/cmdline" 2>/dev/null && kill "$OLD" 2>/dev/null
+fi
+echo $$ > "$DIR/tv.pid"
+# the processes of a previous send; [y] and [f] keep pkill from matching its own command line.
+# An ffmpeg held by the TCP brake ignores TERM: after a second, kill -9
+stop_sending() { pkill -f "[y]t-dlp.*-o - " 2>/dev/null; pkill -f "[f]fmpeg.*-f mpegts -muxrate" 2>/dev/null; sleep 1
+  pkill -9 -f "[f]fmpeg.*-f mpegts -muxrate" 2>/dev/null; }
+[ "$1" = stop ] && { stop_sending; rm -f "$STATE"; exit 0; }
+if [ "$1" = channels ]; then $REMOTE list | column -c 120; exit 0; fi
+
+if [[ ! "$1" =~ ^(https?://|/|~|\.) ]] && [ ! -e "$1" ]; then
+  # a live channel: try each link with that name until one answers
+  URL=
+  while read -r u; do
+    [ -n "$u" ] || continue
+    timeout 15 ffprobe -v error -rw_timeout 8000000 -user_agent "$UA" -select_streams v:0 \
+      -show_entries stream=codec_name -of csv=p=0 "$u" </dev/null 2>/dev/null | grep -q . && { URL=$u; break; }
+  done < <($REMOTE url "$1")
+  [ -z "$URL" ] && { echo "channel \"$1\" not found or not answering (tv channels for the list)"; exit 1; }
+  echo "channel: $URL"
+  set -- "$URL" "${@:2}"; RE=; LIVE=1
+fi
+
+# stickd does not always start at boot: if it is not listening, start it through adb over Wi-Fi
+running() { timeout 15 adb -s $PHONE:5555 shell su -c "ps" 2>/dev/null | grep -q "/data/local/tmp/busybox"; }
+ready() { timeout 10 adb -s $PHONE:5555 get-state 2>/dev/null | grep -q device; }
+for attempt in 1 2 3; do
+  [ "${TV_ADB:-1}" = 0 ] && break
+  running && break
+  # reconnect adb only if needed, and wait for the phone ("offline" right after connect)
+  if ! ready; then
+    adb disconnect $PHONE:5555 >/dev/null 2>&1; adb connect $PHONE:5555 >/dev/null
+    for i in 1 2 3 4 5; do sleep 2; ready && break; done
+    running && break
+  fi
+  timeout 15 adb -s $PHONE:5555 shell su -c "'/data/local/tmp/busybox setsid sh /data/local/tmp/stickd.sh </dev/null >/dev/null 2>&1 &'"
+  for i in $(seq 10); do sleep 2; running && break; done
+  running && { echo "stickd started on the phone"; break; }
+  [ $attempt = 3 ] && { echo "the phone does not answer: is it on and on Wi-Fi?"; exit 1; }
+done
+
+# the old send stops only now, with the new source found: the TV goes without data as little as possible
+stop_sending
+exec 3<>/dev/tcp/$PHONE/$PORT || { echo "the phone does not accept connections on port $PORT"; exit 1; }
+# ringfs answers "S 0" (new session, the TV is not watching) or "C <ms>" (clock where the TV is)
+read -r -t 10 TYPE MS <&3
+OFF=0; [ "$TYPE" = C ] && [ "${MS:-0}" -gt 0 ] && OFF=$(awk -v m="$MS" 'BEGIN{printf "%.3f", m/1000}')
+if [ -n "$JUMP$GOTO" ]; then
+  # where the TV is: from its clock if it is in the video, otherwise from the time since the send began
+  if [ "$OFF" != 0 ]; then NOW=$(awk -v s="$FROM" -v t="$OFF" -v o="$CLOCK0" 'BEGIN{printf "%.0f", s + t - o}')
+  else NOW=$(( ${FROM%.*} + $(date +%s) - STARTED )); fi
+  if [ -n "$GOTO" ]; then TV_START=$GOTO; else TV_START=$(( NOW + JUMP * 60 )); [ $TV_START -lt 0 ] && TV_START=0; fi
+  echo "the TV was at $(hms $NOW), restarting from $(hms $TV_START)"
+fi
+
+rm -rf "$TMP"; mkdir -p "$TMP"
+if [[ "$1" =~ ^https?://([a-z0-9-]+\.)*(youtube\.com|youtu\.be|vimeo\.com|dailymotion\.com|twitch\.tv)/ ]]; then
+  # yt-dlp downloads video and audio into two pipes; ffmpeg reads them (YouTube refuses ffmpeg directly)
+  mkfifo "$TMP/v" "$TMP/a"
+  $YT -f "bv*[height<=720][vcodec^=avc1]/bv*[height<=720]/bv*" -o - "$1" > "$TMP/v" &
+  $YT -f "ba[ext=m4a]/ba" -o - "$1" > "$TMP/a" &
+  IN=($RE -i "$TMP/v" $RE -i "$TMP/a"); MAP=(-map 0:v:0 -map 1:a:0)
+else
+  # file, direct link or live channel: one audio track, the preferred language if there is one
+  INFO=$(ffprobe -v error -user_agent "$UA" -select_streams a -show_entries stream=index,channels:stream_tags=language -of csv=p=0 "$1")
+  A=; [ -n "$TV_LANG" ] && A=$(echo "$INFO" | awk -F, -v l="$TV_LANG" '$3==l{print $1; exit}')
+  [ -z "$A" ] && A=$(echo "$INFO" | head -1 | cut -d, -f1)
+  CH=$(echo "$INFO" | awk -F, -v a="$A" '$1==a{print $2}')
+  HTTP=(); [[ "$1" =~ ^https?:// ]] && HTTP=(-user_agent "$UA")
+  IN=("${HTTP[@]}" ${TV_START:+-ss $TV_START} $RE -i "$1"); MAP=(-map 0:v:0 -map 0:$A)
+  # 5.1 -> stereo with louder dialogue (centre channel)
+  [ "$CH" = 6 ] && PAN="pan=stereo|c0=0.45*c0+1.3*c2+0.3*c4+0.15*c3|c1=0.45*c1+1.3*c2+0.3*c5+0.15*c3,"
+fi
+# for jumps: what is on air, where it started and with which clock
+KIND=film; [ -n "$LIVE" ] && KIND=live; [ -p "$TMP/v" ] && KIND=youtube
+printf 'SOURCE=%q\nFROM=%s\nCLOCK0=%s\nSTARTED=%s\nKIND=%s\n' "$1" "${TV_START:-0}" "$OFF" "$(date +%s)" "$KIND" > "$STATE"
+# even, loud volume (live channels and many videos are quiet compared to TV)
+AF=(-af "${PAN}loudnorm=I=-14:TP=-1.5:LRA=11")
+ffmpeg -hide_banner -loglevel warning -stats "${IN[@]}" "${MAP[@]}" \
+  -vf "scale=-2:'min($HEIGHT,ih)',fps=30" -c:v libx264 -preset veryfast -profile:v main -pix_fmt yuv420p \
+  -b:v ${VB}k -maxrate ${VB}k -bufsize ${VB}k -g 60 \
+  "${AF[@]}" -c:a aac -b:a ${AB}k -ac 2 -ar 48000 \
+  -output_ts_offset $OFF -mpegts_flags +initial_discontinuity \
+  -f mpegts -muxrate ${MUX}k -mpegts_service_id 1 -mpegts_pmt_start_pid 0x1000 -mpegts_start_pid 0x100 - >&3
+exec 3>&-
+rm -rf "$TMP"
+[ "$(cat "$DIR/tv.pid" 2>/dev/null)" = $$ ] && rm -f "$DIR/tv.pid"

@@ -1,0 +1,7 @@
+__pycache__/
+*.img
+*.ts
+*.mp4
+pieces/
+phone/ringfs
+ringfs

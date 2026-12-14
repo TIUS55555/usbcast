@@ -1,0 +1,8 @@
+# Akai TV with built-in Android, 10 min of viewing, 2026-12-06, stream at 3.5 Mbit/s, Galaxy J3 as the stick
+BLOCK_MB=1.00
+REREAD_MB=0.75
+AMPLIFICATION=1.00
+RING_MIN_MB=3.7
+LEAD_MB=2.5
+USB_MIN_KBS=429
+OPENING_MB=4.2

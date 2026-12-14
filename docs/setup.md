@@ -85,7 +85,7 @@ To start it at boot with Magisk, copy `phone/magisk-service.sh` to `/data/adb/se
 ## 4. Install on the server
 
 ```bash
-git clone <this repository> ~/usbcast
+git clone https://github.com/TIUS55555/usbcast ~/usbcast
 ln -s ~/usbcast/server/tv ~/bin/tv
 echo 'export TV_PHONE=<phone address>' >> ~/.profile
 mkdir -p ~/.config/systemd/user
